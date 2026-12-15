@@ -70,7 +70,7 @@ def emit(severity, review, blocked, stalled, worker_down, active_trouble, summar
         ("blocked", len(blocked), "none" if not blocked else
             "%d ready job(s) blocked behind an older review hold" % len(blocked)),
         ("stalled", len(stalled), "none" if not stalled else
-            "%d ready job(s) with no fax in flight for over %dm"
+            "%d job(s) with no fax in flight for over %dm"
             % (len(stalled), STALL_SECONDS // 60)),
         ("workerDown", worker_down, "worker not active" if worker_down else "worker active"),
         ("activeTrouble", len(active_trouble), "none" if not active_trouble else
@@ -105,14 +105,21 @@ for r in unfinished:
         blocked.append(r)
         blocked_ids.add(r["rowid"])
 
-active_recipients = {r["recipient"] for r in unfinished
-                     if r["state"] in ("active", "submitting")}
+in_flight = set()
+for r in unfinished:
+    if r["state"] in ("active", "submitting"):
+        in_flight.add(r["recipient"])
+    elif (r["state"] == "retry" and r["due"]
+          and NOW - r["due"] <= STALL_SECONDS):
+        # A retry that is due soon (or was due within the grace period) is
+        # still serializing its destination; ready jobs behind it are normal.
+        in_flight.add(r["recipient"])
 
 stalled = []
 for r in unfinished:
     if r["state"] not in ("ready", "retry") or r["rowid"] in blocked_ids:
         continue
-    if r["recipient"] in active_recipients:
+    if r["recipient"] in in_flight:
         continue
     if r["state"] == "retry":
         if r["due"] and NOW - r["due"] > STALL_SECONDS:

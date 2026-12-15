@@ -1221,6 +1221,7 @@ severity       0=OK, 1=Warning, 2=Critical
 review         count of unfinished jobs in state=review
 blocked        ready/retry jobs behind an older review job for the same number
 stalled        ready/retry jobs older than 15 minutes with no fax in flight for that number
+               (active/submitting, or a retry due within the 15-minute grace period)
 workerDown     1 when the worker service/process is not active
 activeTrouble  active jobs queued over 30 minutes or reporting unavailable status
 ```
