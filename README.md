@@ -152,7 +152,8 @@ RingCentral_Fax_API/
 ├── docs/
 │   └── delivery-tracking.md
 ├── scripts/
-│   └── sam_fax_delivery_check.py
+│   ├── sam_fax_delivery_check.py
+│   └── sam_fax_health_check.sh
 └── tests/
 ```
 
@@ -1138,6 +1139,42 @@ echo
 echo "=== FAILED ==="
 ls -1 /var/spool/ringcentral-fax/failed 2>/dev/null
 '
+```
+
+## Service and Queue Health (SolarWinds SAM)
+
+[`scripts/sam_fax_health_check.sh`](scripts/sam_fax_health_check.sh) is the
+source-of-record copy of the bash check for a SolarWinds SAM **Linux/Unix Script
+Monitor** covering the local services and CUPS queue. Configure:
+
+```text
+Script Arguments: /bin/bash ${SCRIPT}
+```
+
+It checks `cups.service`, `ringcentral-fax-worker.service`, and the CUPS queue
+named in the script (shown as `sap_rfax_test`; substitute the deployed queue
+name such as `sap_rfax` if different). The script has no hostname, IP address,
+company name, or credentials built in; it queries the local host with `lpstat
+-h localhost` and relies on SAM's node configuration for SSH connectivity.
+
+It always exits 0 and emits:
+
+```text
+CUPS          0=active, 1=not active
+RingCentral   0=active, 1=not active
+FaxQueue      0=enabled, 1=disabled or status unavailable
+```
+
+Set each statistic's Critical threshold to `> 0` (or Warning `> 0` if you only
+want notification). Expected healthy output:
+
+```text
+Statistic.CUPS: 0
+Message.CUPS: cups.service is active
+Statistic.RingCentral: 0
+Message.RingCentral: ringcentral-fax-worker.service is active
+Statistic.FaxQueue: 0
+Message.FaxQueue: sap_rfax_test is enabled
 ```
 
 ## Delivery-State Holds (SolarWinds SAM)
