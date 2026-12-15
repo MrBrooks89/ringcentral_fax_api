@@ -7,7 +7,7 @@ not proof of delivery. SAP/CUPS ingestion is unchanged.
 ## Scheduling and retry policy
 
 - One unfinished job owns each normalized destination number. Formatting variants
-  such as `(903) 526-3662` and `+19035263662` share the same destination queue.
+  such as `(555) 555-0162` and `+15555550162` share the same destination queue.
 - Other numbers can be submitted while a destination is receiving, retrying, or
   awaiting manual review. The existing seven-second global POST pacing remains.
 - Only a **final `SendingFailed` with recipient `faxErrorCode: LineBusy`** is
@@ -153,3 +153,28 @@ claim that delivery completed. Stop the service before either diagnostic command
 
 For rollback, stop the worker and reconcile all active/review jobs before using
 the old submission-only worker; the old version does not honor destination holds.
+
+## Holds, monitoring, and duplicates
+
+- Review holds have no automatic expiry or notification. A `review` job with no
+  message ID keeps its destination blocked until an administrator reconciles it;
+  other destinations continue. Monitor `state='review'` regularly (for example
+  with `scripts/sam_fax_delivery_check.py` from a SolarWinds SAM Linux/Unix
+  Script Monitor) and reconcile promptly.
+- Typical incident signature: a worker log line such as
+  `REVIEW ... Submission uncertain: ApiException (HTTP 520)` is followed by
+  newer jobs for that destination remaining `ready`. Verify the original in
+  RingCentral, reconcile it with `--confirmed-failed` or `--confirmed-sent` (or
+  attach a verified `--message-id`), restart the worker, and watch the backlog
+  drain one fax at a time. Check the backlog for duplicate SAP reprints before
+  letting it drain.
+- The queue keys jobs by filename only and does not deduplicate document/PO
+  content. Duplicate SAP prints become separate rows and are faxed separately
+  unless they are cancelled while provably never submitted.
+- `completed` means RingCentral reported `Sent`; it is not independent proof of
+  printing at the receiving fax machine. Any `failed` row still requires
+  business follow-up such as a new SAP reprint or correcting the destination.
+- To verify a destination drained, query unfinished rows read-only in
+  `queue.sqlite3` rather than relying only on directory listings; active state
+  moves PDFs out of the spool directories. Never delete database rows or copy a
+  tracked raw file back into `pending/` to force a resend.

@@ -148,7 +148,12 @@ RingCentral_Fax_API/
 ├── ringcentral-fax-worker.service
 ├── sapfax
 ├── .env.example
-└── test_sap_fax.txt
+├── test_sap_fax.txt
+├── docs/
+│   └── delivery-tracking.md
+├── scripts/
+│   └── sam_fax_delivery_check.py
+└── tests/
 ```
 
 Production layout:
@@ -1135,6 +1140,82 @@ ls -1 /var/spool/ringcentral-fax/failed 2>/dev/null
 '
 ```
 
+## Delivery-State Holds (SolarWinds SAM)
+
+CUPS, worker-service, and queue-directory checks can all be green while one
+destination is held in `delivery-state/queue.sqlite3`. The read-only script in
+[`scripts/sam_fax_delivery_check.py`](scripts/sam_fax_delivery_check.py) backs a
+SolarWinds SAM **Linux/Unix Script Monitor** (SSH Script Monitor) for that state.
+The version-controlled file is the source of record; SAM stores a copy in the
+monitor's Script Body.
+
+Configure the monitor:
+
+```text
+Script Arguments: /usr/bin/python3 ${SCRIPT}
+```
+
+The script has no hostname, IP address, company name, credentials, or
+destination numbers built in. Deployment details stay in SAM's node and
+credential configuration. At runtime it prints job filenames, recipients,
+message IDs, and details for held jobs into SAM's script output, so treat that
+output as operational data.
+
+Create a dedicated read-only monitoring account (or use an existing SAM SSH
+account) and grant only traversal on the spool path plus read access to the
+database and state directory:
+
+```bash
+sudo setfacl -m u:SAM_ACCOUNT:--x /var/spool/ringcentral-fax
+sudo setfacl -m u:SAM_ACCOUNT:--x /var/spool/ringcentral-fax/delivery-state
+sudo setfacl -m u:SAM_ACCOUNT:r-- /var/spool/ringcentral-fax/delivery-state/queue.sqlite3
+sudo setfacl -d -m u:SAM_ACCOUNT:r-- /var/spool/ringcentral-fax/delivery-state
+```
+
+If SQLite WAL/SHM files already exist in `delivery-state/`, grant the account
+read access to those too. The script opens SQLite with `mode=ro` and only calls
+`systemctl`/`pgrep` to check whether the worker is active; it sends, edits, and
+deletes nothing.
+
+The script always exits 0 and emits these `Statistic.*` / `Message.*` pairs:
+
+```text
+severity       0=OK, 1=Warning, 2=Critical
+review         count of unfinished jobs in state=review
+blocked        ready/retry jobs behind an older review job for the same number
+stalled        ready/retry jobs older than 15 minutes with no fax in flight for that number
+workerDown     1 when the worker service/process is not active
+activeTrouble  active jobs queued over 30 minutes or reporting unavailable status
+```
+
+Set SAM thresholds to let those statistics drive component status:
+
+```text
+severity       Warning > 0, Critical > 1
+review         Critical > 0
+workerDown     Critical > 0
+blocked        Warning > 0 (or Critical)
+stalled        Warning > 0
+activeTrouble  Warning > 0
+```
+
+Apply the template as a separate Application Monitor (do not override the
+existing CUPS/RingCentral/queue monitor), then create an alert rule scoped to
+that node and component. Include Warning in the trigger if stall/backlog alerts
+are wanted, and set a reset condition such as `Component Status is equal to Up`.
+
+Healthy output looks like:
+
+```text
+Statistic.severity: 0
+Message.severity: OK - no holds, worker active
+Statistic.review: 0
+Statistic.blocked: 0
+Statistic.stalled: 0
+Statistic.workerDown: 0
+Statistic.activeTrouble: 0
+```
+
 ---
 
 # Troubleshooting
@@ -1210,6 +1291,112 @@ sudo -u lp \
 
 ---
 
+## One Fax Number Stopped While Others Work
+
+The worker submits one fax at a time per normalized destination. If a
+submission fails ambiguously (for example, `ApiException (HTTP 520)`, a timeout,
+or a connection loss during the POST), the job is put in `state='review'` with
+no message ID and is deliberately **not retried** to avoid duplicate faxes.
+That held job keeps the destination lock, so every later `ready` job for the
+same number waits silently while other destinations continue normally.
+
+Confirm the hold with a read-only query (safe while the worker is running):
+
+```bash
+sudo python3 - <<'PY'
+import sqlite3
+db = sqlite3.connect(
+    "file:/var/spool/ringcentral-fax/delivery-state/queue.sqlite3?mode=ro",
+    uri=True, timeout=5)
+for row in db.execute("""
+    select recipient, job, state, attempts, ifnull(message_id, '-'), detail
+    from jobs
+    where state not in ('completed', 'failed')
+    order by recipient, rowid
+"""):
+    print(row)
+PY
+```
+
+Look for a row with `state='review'`, usually `message_id` empty and detail
+`Submission uncertain: ...`. Check the worker log for the original event:
+
+```bash
+sudo journalctl \
+  -u ringcentral-fax-worker \
+  --since "24 hours ago" \
+  --no-pager |
+grep -E 'REVIEW|Status unavailable|SUBMITTED|DELIVERED|FAILED'
+```
+
+To resolve it, verify the held fax in RingCentral using destination, submission
+time, and document/PO identity (not destination alone). Stop the worker, then
+reconcile the exact job filename:
+
+```bash
+sudo systemctl stop ringcentral-fax-worker
+
+sudo -u lp /opt/ringcentral-fax/venv/bin/python \
+  /opt/ringcentral-fax/delivery_queue.py \
+  --job EXACT_JOB_FILENAME --confirmed-failed
+
+sudo systemctl start ringcentral-fax-worker
+```
+
+If the fax was delivered, use `--confirmed-sent` instead, or
+`--message-id VERIFIED_NUMERIC_MESSAGE_ID` to resume monitoring. See
+[delivery tracking and reconciliation](docs/delivery-tracking.md) for details.
+
+**Do not delete rows from `queue.sqlite3`** and **do not copy a raw job back
+into `pending/`** to force a resend. Reusing an existing job filename can cause
+a `UNIQUE constraint failed` loop on every worker start; reprint from SAP as a
+new job with a new filename. Also note that the gateway does not deduplicate by
+PO content: duplicate SAP prints are sent as separate faxes unless cancelled
+before submission.
+
+---
+
+## Verify a Backlog Drained
+
+Use read-only queries to check whether a destination has unfinished work:
+
+```bash
+sudo python3 - <<'PY'
+import sqlite3
+db = sqlite3.connect(
+    "file:/var/spool/ringcentral-fax/delivery-state/queue.sqlite3?mode=ro",
+    uri=True, timeout=5)
+print("unfinished by recipient and state:")
+for row in db.execute("""
+    select recipient, state, count(*)
+    from jobs
+    where state not in ('completed', 'failed')
+    group by recipient, state
+    order by recipient, state
+"""):
+    print(row)
+print("\nunfinished rows:")
+for row in db.execute("""
+    select recipient, job, state, attempts, ifnull(message_id, '-'),
+           datetime(nullif(submitted, 0), 'unixepoch', 'localtime'), detail
+    from jobs
+    where state not in ('completed', 'failed')
+    order by recipient, rowid
+"""):
+    print(row)
+PY
+```
+
+A drained destination has no unfinished rows. For the historical batch, confirm
+`completed` means RingCentral reported `Sent` (the gateway cannot independently
+prove the receiving fax machine printed it), and inspect every `failed` row —
+failed jobs need business follow-up, normally a new SAP reprint. To cancel a
+duplicate that is provably still `ready` with `attempts=0`, no `message_id`,
+and no `submitted` timestamp, stop the worker and use a reviewed offline
+procedure or reconciliation command; never raw-delete database rows.
+
+---
+
 ## RingCentral HTTP 429
 
 The persistent worker should prevent repeated OAuth authentication during normal batches.
@@ -1219,6 +1406,18 @@ If the RingCentral API still returns `429`, inspect the worker log and RingCentr
 The worker is designed to identify common rate-limit indicators, wait before retrying, and pace normal fax submissions.
 
 Do not repeatedly restart the worker during an active penalty interval unless necessary, because a restart causes a new authentication request.
+
+---
+
+## RingCentral HTTP 5xx / HTTP 520
+
+A 5xx response such as `ApiException (HTTP 520)` is an HTTP response from
+RingCentral or its edge provider; it is not proof of a local internet outage.
+The outcome of the fax POST is ambiguous: RingCentral may or may not have
+accepted the submission. That is why the worker holds the job in `review`
+instead of retrying automatically. Check RingCentral outbound fax history and
+reconcile the held job as described above and in
+[delivery tracking](docs/delivery-tracking.md).
 
 ---
 
